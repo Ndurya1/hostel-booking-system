@@ -8,6 +8,9 @@ class Settings(BaseSettings):
     daraja_passkey: str
     daraja_callback_url: str
     database_url: str
+    reservation_hold_minutes: int = 10
+    allowed_origins: list[str] = []
+    sql_echo: bool = False
 
     model_config = SettingsConfigDict(
         env_file=".env",

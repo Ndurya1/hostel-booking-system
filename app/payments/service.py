@@ -1,7 +1,17 @@
-# app/payments/servic
-from app.payments.daraja import DarajaClient
+# app/payments/service.py
+import logging
+from decimal import Decimal
+
 from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.errors import PaymentInitiationError
+from app.payments.daraja import DarajaClient
+from app.payments.models import PaymentStatus
 from app.payments.repository import PaymentRepository
+from app.reservations.models import ReservationStatus
+from app.reservations.repository import ReservationRepository
+
+logger = logging.getLogger(__name__)
 
 
 class PaymentService:
@@ -86,90 +96,122 @@ class PaymentService:
             "checkout_request_id": checkout_request_id,
         }
 
-    async def process_callback(self, payload: dict, db: AsyncSession,):
-        print(">>> CALLBACK RECEIVED")
-        print(">>> CALLBACK PAYLOAD:", payload)
+    async def initiate_reservation_payment(
+        self,
+        db: AsyncSession,
+        reservation_id,
+        phone_number: str,
+        amount: int,
+        account_reference: str,
+        transaction_desc: str,
+    ) -> str:
+        """STK push for a reservation. The amount comes from the server-side quote, never the client.
 
+        Returns the CheckoutRequestID. Raises PaymentInitiationError if Daraja
+        rejects the request or cannot be reached.
+        """
+        repository = PaymentRepository(db)
+        payment = await repository.create_pending(
+            phone_number=phone_number,
+            amount=amount,
+            account_reference=account_reference,
+            reservation_id=reservation_id,
+        )
+
+        try:
+            response = await self.daraja.send_stk_push(
+                phone_number=phone_number,
+                amount=amount,
+                account_reference=account_reference,
+                transaction_desc=transaction_desc,
+            )
+        except Exception as exc:  # network error, bad token, timeout...
+            logger.exception("STK push call failed")
+            await repository.mark_failed(payment, f"STK request error: {exc}")
+            raise PaymentInitiationError("Could not reach M-Pesa, please try again")
+
+        # ResponseCode "0" only means Safaricom accepted the request, NOT that money moved.
+        if response.get("ResponseCode") != "0":
+            await repository.mark_failed(payment, f"STK rejected: {response}")
+            raise PaymentInitiationError("M-Pesa rejected the payment request")
+
+        await repository.attach_checkout_ids(
+            payment,
+            merchant_request_id=response["MerchantRequestID"],
+            checkout_request_id=response["CheckoutRequestID"],
+        )
+        return response["CheckoutRequestID"]
+
+    async def process_callback(self, payload: dict, db: AsyncSession):
+        """Handle Daraja's async result. Safe to receive twice (idempotent)."""
         callback = payload["Body"]["stkCallback"]
         checkout_request_id = callback["CheckoutRequestID"]
-        merchant_request_id = callback["MerchantRequestID"]
-        result_code = callback["ResultCode"]
-        result_description = callback["ResultDesc"]
+        merchant_request_id = callback.get("MerchantRequestID")
+        result_code = int(callback["ResultCode"])
+        result_description = callback.get("ResultDesc", "")
 
-        print(">>> CHECKOUT ID:", checkout_request_id)
-        print(">>> RESULT CODE:", result_code)
+        # Failed callbacks carry no CallbackMetadata, so never assume it exists.
+        items = (callback.get("CallbackMetadata") or {}).get("Item", [])
+        metadata = {item["Name"]: item.get("Value") for item in items}
+        receipt_number = metadata.get("MpesaReceiptNumber")
 
-        repository = PaymentRepository(db)
+        payments = PaymentRepository(db)
+        reservations = ReservationRepository(db)
 
-        payment = await repository.get_by_checkout_request_id(
-        checkout_request_id
-    )
-        print(">>> PAYMENT FOUND:", payment)
+        payment = await payments.get_by_checkout_request_id(checkout_request_id, lock=True)
         if payment is None:
-            print(">>> PAYMENT NOT FOUND")
-            return {
-            "success": False,
-            "message": "Payment not found",
-        },
-    
-        if result_code != 0:
-            print(">>> UPDATING PAYMENT TO FAILED")
+            await db.rollback()
+            logger.warning("Callback for unknown CheckoutRequestID %s", checkout_request_id)
+            return {"status": "UNKNOWN_PAYMENT", "checkout_request_id": checkout_request_id}
 
-            await repository.update_payment_result(
-                    payment=payment,
-                    status="SUCCESS",
-                    result_code=result_code,
-                    result_description=result_description,
-                    receipt_number=receipt_number,
+        if payment.status != PaymentStatus.PENDING:
+            current_status = payment.status  # read BEFORE rollback expires the object
+            await db.rollback()  # release the row lock
+            logger.info("Duplicate callback for %s ignored (already %s)", checkout_request_id, current_status)
+            return {"status": "DUPLICATE", "payment_status": current_status,
+                    "checkout_request_id": checkout_request_id}
+
+        paid = result_code == 0
+        note = result_description
+        if paid:
+            paid_amount = Decimal(str(metadata.get("Amount", "0")))
+            if paid_amount != Decimal(payment.amount):
+                paid = False
+                note = f"AMOUNT_MISMATCH: paid {paid_amount}, expected {payment.amount}. Needs manual review."
+
+        await payments.update_payment_result(
+            payment=payment,
+            status=PaymentStatus.SUCCESS if paid else PaymentStatus.FAILED,
+            result_code=result_code,
+            result_description=note,
+            receipt_number=receipt_number,
+        )
+
+        reservation_status = None
+        if payment.reservation_id is not None:
+            target = ReservationStatus.CONFIRMED if paid else ReservationStatus.FAILED
+            applied = await reservations.mark_if_pending(payment.reservation_id, target)
+            reservation_status = target if applied else "UNCHANGED"
+            if paid and not applied:
+                # Money arrived but the hold had already expired/cancelled: flag for a refund.
+                payment.result_description = (
+                    f"{note} | LATE_PAYMENT: reservation was no longer pending, refund required"
                 )
-            print(">>> PAYMENT UPDATED TO FAILED")
-         
-            return {
-                "status": "FAILED",
-                "checkout_request_id": checkout_request_id,
-                "merchant_request_id": merchant_request_id,
-                "result_code": result_code,
-                "result_description": result_description,
-            }
+                logger.error("LATE PAYMENT %s for reservation %s", receipt_number, payment.reservation_id)
 
-        metadata = callback["CallbackMetadata"]["Item"]
-
-        # Convert Daraja's Item list into something easier to use.
-        metadata_dict = {
-            item["Name"]: item.get("Value")
-            for item in metadata
-        }
-
-        receipt_number = metadata_dict.get(
-        "MpesaReceiptNumber"
-    )
-
-        await repository.update_payment_result(
-        payment=payment,
-        status="SUCCESS",
-        result_code=result_code,
-        result_description=result_description,
-        receipt_number=receipt_number,
-    )
-
-        print(">>> PAYMENT UPDATED TO SUCCESS")
-
-      
+        await db.commit()  # payment + reservation change together
 
         return {
-            "status": "SUCCESS",
+            "status": "SUCCESS" if paid else "FAILED",
             "checkout_request_id": checkout_request_id,
             "merchant_request_id": merchant_request_id,
             "result_code": result_code,
-            "result_description": result_description,
-            "amount": metadata_dict.get("Amount"),
-            "mpesa_receipt_number": metadata_dict.get(
-                "MpesaReceiptNumber"
-            ),
-            "transaction_date": metadata_dict.get(
-                "TransactionDate"
-            ),
-            "phone_number": metadata_dict.get("PhoneNumber"),
+            "result_description": note,
+            "reservation_status": reservation_status,
+            "amount": metadata.get("Amount"),
+            "mpesa_receipt_number": receipt_number,
+            "transaction_date": metadata.get("TransactionDate"),
+            "phone_number": metadata.get("PhoneNumber"),
         }
 
 payment_service = PaymentService()

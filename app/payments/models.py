@@ -1,14 +1,15 @@
 from datetime import datetime
+from decimal import Decimal
 from enum import StrEnum
 from uuid import UUID, uuid4
 
 from sqlalchemy import String, Integer, Numeric, Text, DateTime
 from sqlalchemy.dialects.postgresql import UUID as PG_UUID
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy import ForeignKey
+from sqlalchemy.orm import Mapped, mapped_column
 
-
-class Base(DeclarativeBase):
-    pass
+from app.database.base import Base
+import app.reservations.models  # noqa: F401  (registers 'reservations' for the FK)
 
 
 class PaymentStatus(StrEnum):
@@ -31,9 +32,15 @@ class Payment(Base):
         nullable=False,
     )
 
-    amount: Mapped[float] = mapped_column(
+    amount: Mapped[Decimal] = mapped_column(
         Numeric(12, 2),
         nullable=False,
+    )
+
+    reservation_id: Mapped[UUID | None] = mapped_column(
+        PG_UUID(as_uuid=True),
+        ForeignKey("reservations.id"),
+        nullable=True,
     )
 
     account_reference: Mapped[str | None] = mapped_column(

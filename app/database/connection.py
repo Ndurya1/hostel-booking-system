@@ -11,7 +11,7 @@ from app.config import settings
 
 engine = create_async_engine(
     settings.database_url,
-    echo=True,  # useful while learning; disable later
+    echo=settings.sql_echo,  # set SQL_ECHO=true in .env to see queries
 )
 
 SessionLocal = async_sessionmaker(
